@@ -131,27 +131,33 @@ class Database:
             (new_id,),
         )
 
-        queued = self._queue_swap_impact(old_table, new_table)
+        impact = self._queue_swap_impact(old_table, new_table)
         self.conn.commit()
         return {
             "version": next_version,
             "table_id": new_id,
             "entries": new_table.to_entries(),
-            "redelivery_queued": queued,
+            "redelivery_queued": impact["queued"],
+            "redelivery_cleared": impact["cleared"],
         }
 
-    def _queue_swap_impact(self, old: LeapTable, new: LeapTable) -> list[str]:
-        """只查交付元数据找出受影响的已交付日，不扫描历史 CSV 内容。"""
+    def _queue_swap_impact(self, old: LeapTable, new: LeapTable) -> dict:
+        """换表后重核补交清单，与新表在同一事务内生效。
+
+        回查范围只取两部分的并集（不读历史 CSV，也不改已交日档）：
+        1. 本次换表可能波及的已交付日——交付日期元数据与受影响 GPS 段求交；
+        2. 原已在补交清单上的日（可能因本次换表而差异消失）。
+
+        每个候选日以其最近一次交付为准，与现行表下的读数比对（GPS 秒集合
+        + UTC 标签）：有差异才列入/保留清单，差异消失即移出。
+        """
+        candidates: set[str] = set()
         delivered_days = [
             r["day"]
             for r in self.conn.execute(
                 "SELECT DISTINCT day FROM deliveries ORDER BY day"
             )
         ]
-        if not delivered_days:
-            return []
-
-        queued: list[str] = []
         for lo, hi in affected_gps_segments(old, new):
             start_day, end_day = segment_day_span(old, new, lo, hi)
             for day_str in delivered_days:
@@ -159,9 +165,25 @@ class Database:
                     continue
                 if end_day is not None and day_str > end_day.isoformat():
                     continue
+                candidates.add(day_str)
+        candidates.update(
+            r["day"] for r in self.conn.execute("SELECT day FROM redelivery_queue")
+        )
+
+        queued: list[str] = []
+        cleared: list[str] = []
+        for day_str in sorted(candidates):
+            if self._delivery_out_of_date(day_str, new):
+                # 新入队记 leap_table_replaced；已在队的保留原原因与入队时间
                 if self._enqueue(day_str, "leap_table_replaced"):
                     queued.append(day_str)
-        return sorted(set(queued))
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM redelivery_queue WHERE day=?", (day_str,)
+                )
+                if cur.rowcount > 0:
+                    cleared.append(day_str)
+        return {"queued": queued, "cleared": cleared}
 
     def _enqueue(self, day_str: str, reason: str) -> bool:
         """入队；已在队列中返回 False。"""

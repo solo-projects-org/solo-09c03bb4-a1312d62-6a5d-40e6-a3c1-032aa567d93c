@@ -35,11 +35,15 @@ echo "== 4. 交付次日档（只含 00:00:00 一条）=="
 curl -sS -X POST "$BASE/deliveries/2017-01-01" | jq .
 curl -sS "$BASE/deliveries/2017-01-01/csv"
 
-echo "== 5. 重取一个当天没有读数的日子 -> 仅表头的空表 =="
+echo "== 5. 重取两个当天没有读数的日子 -> 仅表头的空表 =="
+echo "--- 2015-06-01：远在闰秒之前，换表影响不到 ---"
 curl -sS -X POST "$BASE/deliveries/2015-06-01" | jq .
 curl -sS "$BASE/deliveries/2015-06-01/csv"
+echo "--- 2017-03-01：在即将受影响的区间内，但内容始终是空表 ---"
+curl -sS -X POST "$BASE/deliveries/2017-03-01" | jq .
+curl -sS "$BASE/deliveries/2017-03-01/csv"
 
-echo "== 6. 无效闰秒表被退回（400），原表沿用 =="
+echo "== 6. 无效闰秒表被退回（400），原表与补交清单都不变 =="
 curl -sS -o /dev/null -w "HTTP %{http_code}\n" -X PUT "$BASE/leap-table" \
   -H 'Content-Type: application/json' \
   -d '{"entries":[{"date":"2016-12-31","offset":0}]}'
@@ -50,14 +54,27 @@ curl -sS -X PUT "$BASE/leap-table" \
   -H 'Content-Type: application/json' \
   -d "{\"entries\": $(cat "$here/leap_table_corrected_2017.json")}" | jq .
 
-echo "== 8. 查看补交清单（只列受影响的已交付日；2015-06-01 不在内）=="
+echo "== 8. 查看补交清单（只列内容真有变化的已交付日）=="
+echo "--- 2016-12-31、2017-01-01 在列；空表日 2017-03-01 与区间外 2015-06-01 不在列 ---"
 curl -sS "$BASE/redeliveries" | jq .
 
-echo "== 9. 按现行表重取补交 2016-12-31（原 :60 读数已移到次日）并销项 =="
+echo "== 9. 把表改回 IERS 2016：差异消失，清单自动销项（redelivery_cleared）=="
+curl -sS -X PUT "$BASE/leap-table" \
+  -H 'Content-Type: application/json' \
+  -d "{\"entries\": $(cat "$here/leap_table_iers_2016.json")}" | jq .
+curl -sS "$BASE/redeliveries" | jq .
+
+echo "== 10. 再次换到勘误表：差异复现，清单重新列出待补交日 =="
+curl -sS -X PUT "$BASE/leap-table" \
+  -H 'Content-Type: application/json' \
+  -d "{\"entries\": $(cat "$here/leap_table_corrected_2017.json")}" | jq .
+curl -sS "$BASE/redeliveries" | jq .
+
+echo "== 11. 按现行表重取补交 2016-12-31（原 :60 读数已移到次日）并销项 =="
 curl -sS -X POST "$BASE/deliveries/2016-12-31" | jq .
 curl -sS "$BASE/deliveries/2016-12-31/csv"
 curl -sS "$BASE/redeliveries" | jq .
 
-echo "== 10. 重取 2017-01-01 后队列清空 =="
+echo "== 12. 重取 2017-01-01 后队列清空 =="
 curl -sS -X POST "$BASE/deliveries/2017-01-01" | jq .
 curl -sS "$BASE/redeliveries" | jq .

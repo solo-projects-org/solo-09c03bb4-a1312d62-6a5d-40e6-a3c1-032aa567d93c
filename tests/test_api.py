@@ -192,6 +192,132 @@ def test_swap_to_identical_table_queues_nothing(client):
     assert client.get("/redeliveries").json()["queue"] == []
 
 
+def test_swap_does_not_queue_unchanged_empty_day(client):
+    # 受影响区间内的空表日：换表前后内容都是仅表头，不应列入补交
+    entries_v1 = [{"date": "2016-12-31", "offset": 1}]
+    put_table(client, entries_v1)
+    leap1 = leap_gps(entries_v1, "2016-12-31")
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1 - 1, "water_level": 2.1},
+        {"gps_seconds": leap1, "water_level": 2.2},
+        {"gps_seconds": leap1 + 1, "water_level": 2.3},
+    ]})
+    client.post("/deliveries/2016-12-31")
+    client.post("/deliveries/2017-01-01")
+    empty = client.post("/deliveries/2017-03-01").json()  # 区间内，但无读数
+    assert empty["empty"] is True
+
+    body = put_table(client, [{"date": "2017-06-30", "offset": 1}])
+    assert set(body["redelivery_queued"]) == {"2016-12-31", "2017-01-01"}
+    queue = [q["day"] for q in client.get("/redeliveries").json()["queue"]]
+    assert "2017-03-01" not in queue
+
+
+def test_swap_does_not_queue_day_whose_readings_are_untouched(client):
+    # 非空日档但读数都在受影响段之外：GPS 秒集合与 UTC 标签均未变，不入队
+    entries_v1 = [{"date": "2016-12-31", "offset": 1}]
+    put_table(client, entries_v1)
+    leap1 = leap_gps(entries_v1, "2016-12-31")
+    noon = leap1 - 43200  # 当天正午，远离闰秒点（受影响段之外）
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": noon, "water_level": 1.0},
+    ]})
+    client.post("/deliveries/2016-12-31")
+
+    body = put_table(client, [{"date": "2017-06-30", "offset": 1}])
+    assert body["redelivery_queued"] == []
+    assert client.get("/redeliveries").json()["queue"] == []
+
+
+def test_swap_back_clears_days_matching_latest_delivery(client):
+    # 换表列入补交后不重取，直接把表改回：交付重新与现行表相符，应移出清单
+    entries_v1 = [{"date": "2016-12-31", "offset": 1}]
+    entries_v2 = [{"date": "2017-06-30", "offset": 1}]
+    put_table(client, entries_v1)
+    leap1 = leap_gps(entries_v1, "2016-12-31")
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1 - 1, "water_level": 2.1},
+        {"gps_seconds": leap1, "water_level": 2.2},
+        {"gps_seconds": leap1 + 1, "water_level": 2.3},
+    ]})
+    client.post("/deliveries/2016-12-31")
+    client.post("/deliveries/2017-01-01")
+
+    forward = put_table(client, entries_v2)
+    assert set(forward["redelivery_queued"]) == {"2016-12-31", "2017-01-01"}
+    assert len(client.get("/redeliveries").json()["queue"]) == 2
+
+    back = put_table(client, entries_v1)
+    assert back["redelivery_queued"] == []
+    assert set(back["redelivery_cleared"]) == {"2016-12-31", "2017-01-01"}
+    assert client.get("/redeliveries").json()["queue"] == []
+
+
+def test_swap_keeps_day_with_pending_readings_backfill(client):
+    # 补录未交的差异不因换表消失：继续留在清单，原原因保留
+    entries_v1 = [{"date": "2016-12-31", "offset": 1}]
+    put_table(client, entries_v1)
+    leap1 = leap_gps(entries_v1, "2016-12-31")
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1 - 1, "water_level": 2.1},
+    ]})
+    client.post("/deliveries/2016-12-31")
+
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1 - 2, "water_level": 2.0},  # 补录当天读数，未重取
+    ]})
+    queue = client.get("/redeliveries").json()["queue"]
+    assert [q["day"] for q in queue] == ["2016-12-31"]
+    assert queue[0]["reason"] == "readings_changed"
+
+    put_table(client, [{"date": "2017-06-30", "offset": 1}])
+    queue = client.get("/redeliveries").json()["queue"]
+    assert [q["day"] for q in queue] == ["2016-12-31"]
+    assert queue[0]["reason"] == "readings_changed"
+
+
+def test_swap_clears_backfill_when_reading_moves_to_other_day(client):
+    # 补录读数在旧表归当天、在新表改属次日：当天差异消失，换表即移出清单
+    entries_v1 = [{"date": "2016-12-31", "offset": 1}]
+    put_table(client, entries_v1)
+    leap1 = leap_gps(entries_v1, "2016-12-31")
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1 - 1, "water_level": 2.1},
+    ]})
+    client.post("/deliveries/2016-12-31")
+
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1, "water_level": 2.2},  # v1 下为当天 23:59:60
+    ]})
+    assert [q["day"] for q in client.get("/redeliveries").json()["queue"]] == ["2016-12-31"]
+
+    # 新表闰秒移走，leap1 变成 2017-01-01T00:00:00Z，当天交付重新相符
+    body = put_table(client, [{"date": "2017-06-30", "offset": 1}])
+    assert body["redelivery_cleared"] == ["2016-12-31"]
+    assert client.get("/redeliveries").json()["queue"] == []
+
+
+def test_invalid_table_leaves_queue_unchanged(client):
+    # 无效表退回：现行表与补交清单两者都不变
+    entries_v1 = [{"date": "2016-12-31", "offset": 1}]
+    put_table(client, entries_v1)
+    leap1 = leap_gps(entries_v1, "2016-12-31")
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1 - 1, "water_level": 2.1},
+    ]})
+    client.post("/deliveries/2016-12-31")
+    client.post("/readings/import", json={"readings": [
+        {"gps_seconds": leap1, "water_level": 2.2},
+    ]})
+    before = client.get("/redeliveries").json()["queue"]
+    assert [q["day"] for q in before] == ["2016-12-31"]
+
+    bad = client.put("/leap-table", json={"entries": [{"date": "2016-12-31", "offset": 5}]})
+    assert bad.status_code == 400
+    assert client.get("/leap-table/active").json()["version"] == 1
+    assert client.get("/redeliveries").json()["queue"] == before
+
+
 def test_import_validation(client):
     put_table(client, [{"date": "2016-12-31", "offset": 1}])
     r = client.post("/readings/import", json={"readings": [
